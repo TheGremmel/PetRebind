@@ -1,0 +1,1114 @@
+--- a/HUDFrobberWidget.as
++++ b/HUDFrobberWidget.as
+@@ -6,14 +6,20 @@
+    import Shared.AS3.Data.FromClientDataEvent;
+    import Shared.AS3.Events.CustomEvent;
+    import Shared.GlobalFunc;
++   import com.adobe.serialization.json.JSONDecoder;
+    import flash.display.MovieClip;
+    import flash.events.Event;
++   import flash.events.IOErrorEvent;
+    import flash.events.KeyboardEvent;
+    import flash.events.MouseEvent;
++   import flash.events.SecurityErrorEvent;
++   import flash.net.URLLoader;
++   import flash.net.URLRequest;
+    import flash.text.TextFormat;
+    import flash.text.TextFormatAlign;
+    import flash.text.TextLineMetrics;
+    import flash.ui.Keyboard;
++   import flash.utils.getTimer;
+    import scaleform.gfx.Extensions;
+    import scaleform.gfx.TextFieldEx;
+    
+@@ -63,11 +69,98 @@
+       
+       private var m_ButtonData:Array;
+       
++      public var __SFCodeObj:Object = new Object();
++      
++      private var petAvailable:Boolean = false;
++      
++      private var petCanHeal:Boolean = false;
++      
++      private var petName:String = "";
++      
++      private var petApi:Object;
++      
++      private var configKey:String = "R";
++      
++      private var configInteract:String = "L";
++      
++      private var configuredNames:Array = [];
++      
++      private var learnedNames:Array = [];
++      
++      private var configReady:Boolean = false;
++      
++      private var configLoader:URLLoader;
++      
++      private var configPath:int = 0;
++      
++      private var configDeadline:int = 0;
++      
++      private var configPaths:Array = ["../modsdata/petrebind.json","modsdata/petrebind.json","Data/modsdata/petrebind.json"];
++      
++      private var petActions:Array = [];
++      
++      private var petArmed:Boolean = false;
++      
++      private var petFocused:Boolean = true;
++      
++      private var petRetry:int = 0;
++      
++      private var petStage:Object;
++      
++      private var petFavorites:int = 0;
++      
++      private var petLastData:Object;
++      
++      private var petCandidate:String = "";
++      
++      private var petNativeConfirmed:String = "";
++      
++      private var petProbeNext:int = 0;
++      
++      private var petProbeUntil:int = 0;
++      
++      private var petDiagnostics:Boolean = false;
++      
++      private var petDiagTarget:String = "";
++      
++      private var petDiagStatus:String = "";
++      
++      private var petDiagReported:Boolean = false;
++      
+       public function HUDFrobberWidget()
+       {
+          super();
+          addFrameScript(0,this.frame1,5,this.frame6,10,this.frame11);
+          Extensions.enabled = true;
++         this.petActions = [{
++            "type":BUTTON_TYPE_A,
++            "nativeCode":69,
++            "nativeLabel":"E",
++            "label":"E",
++            "key":69,
++            "active":false,
++            "registered":false,
++            "suppressed":false,
++            "originalSuppressed":false,
++            "down":false,
++            "hint":null,
++            "ps":"",
++            "xb":""
++         },{
++            "type":BUTTON_TYPE_X,
++            "nativeCode":82,
++            "nativeLabel":"R",
++            "label":"R",
++            "key":82,
++            "active":false,
++            "registered":false,
++            "suppressed":false,
++            "originalSuppressed":false,
++            "down":false,
++            "hint":null,
++            "ps":"",
++            "xb":""
++         }];
+          this.ButtonHintBar_mc = this.Internal_mc.ButtonHintBar_mc;
+          this.Header_mc = this.Internal_mc.Header_mc;
+          this.m_HeaderTextFormat = this.Header_mc.Header_tf.getTextFormat();
+@@ -75,6 +168,10 @@
+          this.ButtonHintBar_mc.useVaultTecColor = true;
+          this.ButtonHintBar_mc.useBackground = false;
+          BSUIDataManager.Subscribe("FrobberData",this.onDataUpdate,TEST_MODE);
++         addEventListener(Event.ENTER_FRAME,this.petTick);
++         addEventListener(Event.ADDED_TO_STAGE,this.petAttach);
++         addEventListener(Event.REMOVED_FROM_STAGE,this.petDetach);
++         this.petAttach(null);
+          if(TEST_MODE)
+          {
+             addEventListener(KeyboardEvent.KEY_DOWN,this.onTestKeyDown);
+@@ -84,6 +181,889 @@
+          }
+       }
+       
++      private function petBridge(scope:Object) : Object
++      {
++         var api:Object;
++         var info:*;
++         try
++         {
++            api = scope == null ? null : scope["__SFCodeObj"];
++            if(api != null && api.call != null)
++            {
++               info = api.call("GetXSRuntimeInfo","{}");
++               if(info is String && String(info).toLowerCase().indexOf("xscal") >= 0 || !(info is String) && info != null && info.runtime != null && String(info.runtime).toLowerCase() == "xscal")
++               {
++                  return api;
++               }
++            }
++         }
++         catch(e:Error)
++         {
++         }
++         return null;
++      }
++      
++      private function petFindBridge() : Object
++      {
++         if(this.__SFCodeObj == null)
++         {
++            this.__SFCodeObj = new Object();
++         }
++         var api:Object = this.petBridge(this);
++         if(api != null)
++         {
++            return api;
++         }
++         var obj:Object = this.parent;
++         while(obj != null)
++         {
++            api = this.petBridge(obj);
++            if(api != null)
++            {
++               return api;
++            }
++            obj = obj.parent;
++         }
++         return this.petBridge(stage);
++      }
++      
++      private function petControls() : Object
++      {
++         var info:Object;
++         try
++         {
++            info = BSUIDataManager.GetDataFromClient("ControlMapData");
++            if(info != null && info.data != null && info.data.uiController != null && int(info.data.uiController) == 0)
++            {
++               return info.data;
++            }
++         }
++         catch(e:Error)
++         {
++         }
++         return null;
++      }
++      
++      private function configDispose() : void
++      {
++         var old:URLLoader = this.configLoader;
++         this.configLoader = null;
++         if(old != null)
++         {
++            old.removeEventListener(Event.COMPLETE,this.configLoaded);
++            old.removeEventListener(IOErrorEvent.IO_ERROR,this.configFailed);
++            old.removeEventListener(SecurityErrorEvent.SECURITY_ERROR,this.configFailed);
++            try
++            {
++               old.close();
++            }
++            catch(e:Error)
++            {
++            }
++         }
++      }
++      
++      private function configStart() : void
++      {
++         if(this.configPath >= this.configPaths.length)
++         {
++            this.configReady = true;
++            return;
++         }
++         try
++         {
++            this.configLoader = new URLLoader();
++            this.configLoader.addEventListener(Event.COMPLETE,this.configLoaded);
++            this.configLoader.addEventListener(IOErrorEvent.IO_ERROR,this.configFailed);
++            this.configLoader.addEventListener(SecurityErrorEvent.SECURITY_ERROR,this.configFailed);
++            this.configDeadline = getTimer() + 800;
++            this.configLoader.load(new URLRequest(String(this.configPaths[this.configPath])));
++         }
++         catch(e:Error)
++         {
++            this.configDispose();
++            ++this.configPath;
++            this.configStart();
++         }
++      }
++      
++      private function configFailed(e:Event) : void
++      {
++         if(e.currentTarget !== this.configLoader)
++         {
++            return;
++         }
++         this.configDispose();
++         ++this.configPath;
++         this.configStart();
++      }
++      
++      private function configLoaded(e:Event) : void
++      {
++         var raw:String;
++         var doc:Object;
++         var h:*;
++         var i:*;
++         var n:*;
++         if(e.currentTarget !== this.configLoader)
++         {
++            return;
++         }
++         raw = String(this.configLoader.data);
++         this.configDispose();
++         try
++         {
++            doc = new JSONDecoder(raw,true).getValue();
++            if(doc != null && !(doc is Array) && !(doc is String))
++            {
++               h = doc.hasOwnProperty("keys.pet_heal") ? doc["keys.pet_heal"] : doc.key;
++               i = doc["keys.pet_interact"];
++               if(h is String && this.petKeyCode(String(h)) > 0 && this.petKeyCode(String(h)) != 69)
++               {
++                  this.configKey = String(h).toUpperCase();
++               }
++               if(i is String && this.petKeyCode(String(i)) > 0 && this.petKeyCode(String(i)) != 82)
++               {
++                  this.configInteract = String(i).toUpperCase();
++               }
++               if(doc.pet_names is Array)
++               {
++                  for each(n in doc.pet_names)
++                  {
++                     if(n is String && String(n).length > 0 && String(n).length <= 128)
++                     {
++                        this.configuredNames.push(String(n).toUpperCase());
++                     }
++                  }
++               }
++               this.petDiagnostics = doc.diagnostics === true;
++               this.configReady = true;
++               if(this.petDiagnostics)
++               {
++                  this.petReport("1.4 loaded | heal " + this.configKey + " | interact " + this.configInteract);
++               }
++               if(this.petLastData != null && !this.petAvailable)
++               {
++                  this.petAvailable = this.petMatches(this.petLastData);
++                  if(this.petAvailable)
++                  {
++                     this.buildButtonInfo(this.petLastData.buttons);
++                  }
++               }
++               return;
++            }
++         }
++         catch(err:Error)
++         {
++         }
++         ++this.configPath;
++         this.configStart();
++      }
++      
++      private function configTick() : void
++      {
++         if(this.configReady)
++         {
++            return;
++         }
++         if(this.configLoader == null)
++         {
++            this.configStart();
++         }
++         else if(getTimer() >= this.configDeadline)
++         {
++            this.configDispose();
++            ++this.configPath;
++            this.configStart();
++         }
++      }
++      
++      private function petKeyCode(label:String) : int
++      {
++         var key:String = label.toUpperCase();
++         if(/^[A-Z0-9]$/.test(key))
++         {
++            return key.charCodeAt(0);
++         }
++         if(/^F([1-9]|1[0-2])$/.test(key))
++         {
++            return 111 + int(key.substr(1));
++         }
++         var names:Object = {
++            "TAB":9,
++            "ENTER":13,
++            "SPACE":32,
++            "SPACEBAR":32,
++            "PAGEUP":33,
++            "PAGE UP":33,
++            "PAGEDOWN":34,
++            "PAGE DOWN":34,
++            "END":35,
++            "HOME":36,
++            "LEFT":37,
++            "UP":38,
++            "RIGHT":39,
++            "DOWN":40,
++            "INSERT":45,
++            "DELETE":46,
++            "BACKSPACE":8
++         };
++         return names.hasOwnProperty(key) ? int(names[key]) : 0;
++      }
++      
++      private function petSetHint(a:Object, key:String) : void
++      {
++         if(a.hint != null)
++         {
++            a.hint.SetButtons(key,a.ps,a.xb);
++         }
++      }
++      
++      private function petRelease() : void
++      {
++         var a:Object;
++         this.petArmed = false;
++         for each(a in this.petActions)
++         {
++            a.active = false;
++            a.down = false;
++            if(this.petApi != null)
++            {
++               if(a.suppressed)
++               {
++                  try
++                  {
++                     this.petApi.call("Input.UnsuppressKey",a.key);
++                  }
++                  catch(e1:Error)
++                  {
++                  }
++               }
++               if(a.originalSuppressed)
++               {
++                  try
++                  {
++                     this.petApi.call("Input.UnsuppressKey",a.nativeCode);
++                  }
++                  catch(e2:Error)
++                  {
++                  }
++               }
++               if(a.registered)
++               {
++                  try
++                  {
++                     this.petApi.call("Input.UnregisterKey",a.key);
++                  }
++                  catch(e3:Error)
++                  {
++                  }
++               }
++            }
++            a.suppressed = false;
++            a.originalSuppressed = false;
++            a.registered = false;
++            this.petSetHint(a,a.nativeLabel);
++         }
++         this.petApi = null;
++         this.petFavorites = 0;
++      }
++      
++      private function petFavoritesKey(controls:Object) : int
++      {
++         var m:Object;
++         try
++         {
++            if(controls.buttonMappings is Array)
++            {
++               for each(m in controls.buttonMappings)
++               {
++                  if(m != null && String(m.userEventName).toLowerCase() == "quickkeys")
++                  {
++                     return this.petKeyCode(String(m.buttonName));
++                  }
++               }
++            }
++         }
++         catch(e:Error)
++         {
++         }
++         return 70;
++      }
++      
++      private function petSuppressesFavorites() : Boolean
++      {
++         if(!this.petArmed || this.petFavorites <= 0)
++         {
++            return false;
++         }
++         for each(var a:Object in this.petActions)
++         {
++            if(a.active && (a.key == this.petFavorites || a.originalSuppressed && a.nativeCode == this.petFavorites))
++            {
++               return true;
++            }
++         }
++         return false;
++      }
++      
++      private function petGate() : Boolean
++      {
++         if(!this.petFocused || stage == null || !this.petAvailable || !this.show || this.isSyncing || this.m_ButtonData == null || !this.petActionAvailable(BUTTON_TYPE_A))
++         {
++            return false;
++         }
++         var obj:Object = this.parent;
++         while(obj != null)
++         {
++            if(!obj.visible || obj.alpha <= 0)
++            {
++               return false;
++            }
++            obj = obj.parent;
++         }
++         return true;
++      }
++      
++      private function petActionAvailable(type:int) : Boolean
++      {
++         var b:HUDFrobberButtonData = this.m_ButtonData == null ? null : this.m_ButtonData[type] as HUDFrobberButtonData;
++         return b != null && b.ButtonEnabled && b.canTap && (type != BUTTON_TYPE_X || this.petCanHeal);
++      }
++      
++      private function petAttach(e:Event) : void
++      {
++         if(stage != null && this.petStage != stage)
++         {
++            this.petStage = stage;
++            this.petFocused = true;
++            if(this.__SFCodeObj == null)
++            {
++               this.__SFCodeObj = new Object();
++            }
++            this.petStage.addEventListener(Event.ACTIVATE,this.petFocus);
++            this.petStage.addEventListener(Event.DEACTIVATE,this.petBlur);
++         }
++      }
++      
++      private function petDetach(e:Event) : void
++      {
++         this.petRelease();
++         this.petSetCandidate("");
++         if(this.petStage != null)
++         {
++            this.petStage.removeEventListener(Event.ACTIVATE,this.petFocus);
++            this.petStage.removeEventListener(Event.DEACTIVATE,this.petBlur);
++            this.petStage = null;
++         }
++      }
++      
++      private function petFocus(e:Event) : void
++      {
++         this.petFocused = true;
++         this.petRetry = 0;
++      }
++      
++      private function petBlur(e:Event) : void
++      {
++         this.petFocused = false;
++         this.petRelease();
++      }
++      
++      private function petTick(e:Event) : void
++      {
++         var controls:Object;
++         var favorites:int;
++         var a:Object;
++         var any:Boolean;
++         var initial:*;
++         var polled:*;
++         this.configTick();
++         if(this.configReady && this.petFocused && stage != null)
++         {
++            this.petProbeNative();
++         }
++         if(!this.configReady || !this.petGate())
++         {
++            if(this.petApi != null || this.petArmed)
++            {
++               this.petRelease();
++            }
++            return;
++         }
++         controls = this.petControls();
++         if(controls == null)
++         {
++            if(this.petApi != null || this.petArmed)
++            {
++               this.petRelease();
++            }
++            return;
++         }
++         favorites = this.petFavoritesKey(controls);
++         if(this.petArmed && this.petFavorites != favorites)
++         {
++            this.petRelease();
++         }
++         try
++         {
++            if(!this.petArmed)
++            {
++               if(getTimer() < this.petRetry)
++               {
++                  return;
++               }
++               this.petRetry = getTimer() + 1000;
++               this.petFavorites = favorites;
++               any = false;
++               for each(a in this.petActions)
++               {
++                  a.label = a.type == BUTTON_TYPE_A ? this.configInteract : this.configKey;
++                  a.key = this.petKeyCode(a.label);
++                  if(a.type == BUTTON_TYPE_A && this.petActionAvailable(BUTTON_TYPE_X) && a.key == this.petKeyCode(this.configKey))
++                  {
++                     a.label = a.nativeLabel;
++                     a.key = a.nativeCode;
++                  }
++                  a.active = this.petActionAvailable(a.type) && a.key > 0 && (a.key != a.nativeCode || a.key == favorites);
++                  if(a.active)
++                  {
++                     any = true;
++                  }
++               }
++               if(!any)
++               {
++                  return;
++               }
++               this.petApi = this.petFindBridge();
++               if(this.petApi == null)
++               {
++                  this.petRelease();
++                  return;
++               }
++               for each(a in this.petActions)
++               {
++                  if(a.active)
++                  {
++                     a.registered = true;
++                     if(this.petApi.call("Input.RegisterKey",a.key) !== true)
++                     {
++                        this.petRelease();
++                        return;
++                     }
++                     initial = this.petApi.call("Input.IsKeyPressed",a.key);
++                     if(!(initial is Boolean))
++                     {
++                        this.petRelease();
++                        return;
++                     }
++                     a.down = initial;
++                     a.suppressed = true;
++                     if(this.petApi.call("Input.SuppressKey",a.key) !== true)
++                     {
++                        this.petRelease();
++                        return;
++                     }
++                     if(a.key != a.nativeCode)
++                     {
++                        a.originalSuppressed = true;
++                        if(this.petApi.call("Input.SuppressKey",a.nativeCode) !== true)
++                        {
++                           this.petRelease();
++                           return;
++                        }
++                     }
++                  }
++               }
++               this.petArmed = true;
++               for each(a in this.petActions)
++               {
++                  if(a.active)
++                  {
++                     this.petSetHint(a,a.label);
++                  }
++               }
++               return;
++            }
++            for each(a in this.petActions)
++            {
++               if(a.active)
++               {
++                  if(!this.petActionAvailable(a.type))
++                  {
++                     this.petRelease();
++                     return;
++                  }
++                  polled = this.petApi.call("Input.IsKeyPressed",a.key);
++                  if(!(polled is Boolean))
++                  {
++                     this.petRelease();
++                     return;
++                  }
++                  if(Boolean(polled) && !a.down)
++                  {
++                     a.down = true;
++                     this.ProcessUserEvent(a.type == BUTTON_TYPE_A ? "__PET_REBIND_INTERACT" : "__PET_REBIND_HEAL",false);
++                     if(!this.petArmed)
++                     {
++                        return;
++                     }
++                  }
++                  else if(!Boolean(polled))
++                  {
++                     a.down = false;
++                  }
++               }
++            }
++         }
++         catch(err:Error)
++         {
++            this.petRelease();
++         }
++      }
++      
++      private function petIsHealButton(b:Object) : Boolean
++      {
++         return b != null && int(b.type) == BUTTON_TYPE_X && b.buttonHint != null && String(b.buttonHint.szTextPC).toUpperCase() == "R" && Boolean(b.enabled) && !Boolean(b.pressAndHold);
++      }
++      
++      private function petIsInteractButton(b:Object) : Boolean
++      {
++         return b != null && int(b.type) == BUTTON_TYPE_A && b.buttonHint != null && String(b.buttonHint.szTextPC).toUpperCase() == "E" && String(b.text).toUpperCase() == "INTERACT" && Boolean(b.enabled) && !Boolean(b.pressAndHold);
++      }
++      
++      private function petSetCandidate(name:String) : void
++      {
++         if(name == this.petCandidate)
++         {
++            return;
++         }
++         this.petCandidate = name;
++         this.petNativeConfirmed = "";
++         this.petProbeNext = 0;
++         this.petProbeUntil = getTimer() + 5000;
++         this.petDiagReported = false;
++         this.petDiagStatus = "";
++      }
++      
++      private function petReport(message:String) : void
++      {
++         if(!this.petDiagnostics)
++         {
++            return;
++         }
++         trace("PetRebind " + message);
++         try
++         {
++            GlobalFunc.ShowHUDMessage("PetRebind: " + message);
++         }
++         catch(e:Error)
++         {
++         }
++      }
++      
++      private function petProviderStatus(p:Object) : String
++      {
++         if(p == null)
++         {
++            return "missing";
++         }
++         if(p.isTest)
++         {
++            return "unavailable";
++         }
++         if(!p.dataReady)
++         {
++            return "pending";
++         }
++         return p.data == null ? "empty" : "ready";
++      }
++      
++      private function petFields(data:Object) : String
++      {
++         var fields:Array = [];
++         if(data != null)
++         {
++            for(var k:String in data)
++            {
++               fields.push(k);
++            }
++         }
++         return fields.join(",");
++      }
++      
++      private function petInspectTarget(data:Object) : void
++      {
++         if(!this.petDiagnostics)
++         {
++            return;
++         }
++         if(data == null || !Boolean(data.show) || Boolean(data.syncing) || data.buttons == null)
++         {
++            this.petDiagTarget = "";
++            return;
++         }
++         var header:String = String(data.headerText);
++         var buttons:Array = [];
++         for each(var b:Object in data.buttons)
++         {
++            if(b != null)
++            {
++               buttons.push(String(b.type) + "/" + String(b.text) + "/" + (b.buttonHint == null ? "?" : String(b.buttonHint.szTextPC)) + "/" + (b.enabled ? "on" : "off"));
++            }
++         }
++         var signature:String = header + "|" + buttons.join(";");
++         if(signature == this.petDiagTarget)
++         {
++            return;
++         }
++         this.petDiagTarget = signature;
++         trace("PetRebind Frobber: " + signature + " fields=" + this.petFields(data));
++         for each(b in data.buttons)
++         {
++            if(b != null && String(b.text).toUpperCase() == "INTERACT")
++            {
++               this.petReport(header + " | " + (this.petAvailable ? (this.petCanHeal ? "pet / heal" : "pet / interact") : "unconfirmed") + " | " + buttons.join("; "));
++               break;
++            }
++         }
++      }
++      
++      private function petMarkerMatches(header:String, markers:Array, data:Object) : Boolean
++      {
++         if(header.length == 0 || markers == null || data == null)
++         {
++            return false;
++         }
++         var id:* = data.entityID;
++         var hasID:Boolean = typeof id == "number" && isFinite(Number(id)) && id > 0 && id < 4294967295 && Math.floor(id) == id;
++         var matches:int = 0;
++         for each(var m:Object in markers)
++         {
++            if(!(m == null || !(m.displayName is String) || String(m.displayName).toUpperCase() != header))
++            {
++               if(!(typeof m.entityID != "number" || !isFinite(Number(m.entityID)) || m.entityID <= 0 || m.entityID >= 4294967295 || Math.floor(m.entityID) != m.entityID))
++               {
++                  if(!(hasID && Number(m.entityID) != Number(id)))
++                  {
++                     matches++;
++                  }
++               }
++            }
++         }
++         return matches == 1;
++      }
++      
++      private function petHUDMarkers() : Array
++      {
++         var result:Array;
++         var plate:Object;
++         var obj:Object = this.parent;
++         var manager:Object = null;
++         var depth:int = 0;
++         while(obj != null && depth < 12)
++         {
++            try
++            {
++               manager = obj["PetMarkerBase"];
++            }
++            catch(e:Error)
++            {
++            }
++            if(manager != null)
++            {
++               break;
++            }
++            obj = obj.parent;
++            depth++;
++         }
++         if(manager == null || !manager.visible)
++         {
++            return null;
++         }
++         result = [];
++         try
++         {
++            for each(plate in manager.PetNameplates)
++            {
++               if(plate != null && plate.visible && plate.PetNamePlateNameGroup_mc != null && plate.PetNamePlateNameGroup_mc.visible && plate.Name_tf != null)
++               {
++                  result.push({
++                     "displayName":String(plate.Name_tf.text),
++                     "entityID":plate.entityID
++                  });
++               }
++            }
++         }
++         catch(e2:Error)
++         {
++            return null;
++         }
++         return result;
++      }
++      
++      private function petProbeNative() : void
++      {
++         var t:int;
++         var markers:Array;
++         var status:String;
++         var p:Object;
++         var candidate:String;
++         var match:Boolean;
++         if(this.petCandidate.length == 0 || this.petLastData == null)
++         {
++            return;
++         }
++         if(this.petAvailable && this.petNativeConfirmed != this.petCandidate)
++         {
++            return;
++         }
++         t = getTimer();
++         if(t < this.petProbeNext || this.petProbeNext < 0)
++         {
++            return;
++         }
++         this.petProbeNext = t + 500;
++         markers = null;
++         status = "PetMarkers unavailable";
++         try
++         {
++            p = BSUIDataManager.GetDataFromClient("PetMarkers");
++            status = "PetMarkers " + this.petProviderStatus(p);
++            if(p != null && !p.isTest && p.dataReady && p.data != null && p.data.Markers is Array)
++            {
++               markers = p.data.Markers;
++            }
++         }
++         catch(e:Error)
++         {
++         }
++         if(markers == null)
++         {
++            try
++            {
++               markers = this.petHUDMarkers();
++            }
++            catch(e2:Error)
++            {
++            }
++            if(markers != null)
++            {
++               status += " / HUD nameplates";
++            }
++         }
++         candidate = this.petCandidate;
++         match = this.petMarkerMatches(candidate,markers,this.petLastData);
++         status += " | " + (markers == null ? "no markers" : String(markers.length) + " markers") + " | " + (match ? "matched " : "no match ") + candidate;
++         if(this.petDiagnostics && status != this.petDiagStatus)
++         {
++            this.petDiagStatus = status;
++            this.petReport(status);
++         }
++         if(match && this.petNativeConfirmed != candidate)
++         {
++            this.petNativeConfirmed = candidate;
++            this.petAvailable = this.petMatches(this.petLastData);
++            if(this.petAvailable)
++            {
++               this.petRetry = 0;
++               this.buildButtonInfo(this.petLastData.buttons);
++            }
++         }
++         else if(!match && this.petNativeConfirmed == candidate)
++         {
++            this.petNativeConfirmed = "";
++            this.petAvailable = this.petMatches(this.petLastData);
++            if(!this.petAvailable)
++            {
++               this.petRelease();
++               this.buildButtonInfo(this.petLastData.buttons);
++            }
++         }
++         if(!match && t >= this.petProbeUntil)
++         {
++            this.petProbeNext = -1;
++         }
++      }
++      
++      private function petMatches(data:Object) : Boolean
++      {
++         var interact:int;
++         var heal:int;
++         var disabledHeal:int;
++         var b:Object;
++         var stimpak:Boolean;
++         var header:String;
++         this.petCanHeal = false;
++         this.petName = "";
++         try
++         {
++            if(data == null || !Boolean(data.show) || Boolean(data.syncing) || data.buttons == null)
++            {
++               this.petSetCandidate("");
++               return false;
++            }
++            interact = 0;
++            heal = 0;
++            disabledHeal = 0;
++            for each(b in data.buttons)
++            {
++               if(b != null)
++               {
++                  stimpak = b.buttonHint != null && int(b.type) == BUTTON_TYPE_X && String(b.buttonHint.szTextPC).toUpperCase() == "R" && !Boolean(b.pressAndHold) && /^(STIMPAK(: (DILUTED|SUPER))?|SUPER STIMPAK|DILUTED STIMPAK)( \([0-9]+\))?$/.test(String(b.text).toUpperCase());
++                  if(!Boolean(b.enabled))
++                  {
++                     if(stimpak)
++                     {
++                        disabledHeal++;
++                     }
++                  }
++                  else if(this.petIsInteractButton(b))
++                  {
++                     interact++;
++                  }
++                  else
++                  {
++                     if(!(stimpak && this.petIsHealButton(b)))
++                     {
++                        this.petSetCandidate("");
++                        return false;
++                     }
++                     heal++;
++                  }
++               }
++            }
++            if(interact != 1 || heal > 1 || disabledHeal > 1 || heal + disabledHeal > 1)
++            {
++               this.petSetCandidate("");
++               return false;
++            }
++            header = data.headerText is String ? String(data.headerText).toUpperCase() : "";
++            if(heal == 1 || disabledHeal == 1)
++            {
++               this.petSetCandidate("");
++               if(header.length > 0 && header.length <= 128 && this.learnedNames.indexOf(header) < 0 && this.learnedNames.length < 32)
++               {
++                  this.learnedNames.push(header);
++               }
++               this.petCanHeal = heal == 1;
++               this.petName = header;
++               return true;
++            }
++            this.petSetCandidate(header);
++            if(header.length > 0 && (this.petNativeConfirmed == header || this.learnedNames.indexOf(header) >= 0 || this.configuredNames.indexOf(header) >= 0))
++            {
++               this.petName = header;
++               return true;
++            }
++         }
++         catch(e:Error)
++         {
++            this.petSetCandidate("");
++         }
++         return false;
++      }
++      
+       private function onTestMouseDown(param1:MouseEvent) : void
+       {
+          this.ProcessUserEvent("Activate",true);
+@@ -190,6 +1170,17 @@
+       private function getDataForButtonHint(param1:Object) : BSButtonHintData
+       {
+          var _loc2_:BSButtonHintData = new BSButtonHintData(param1.text,param1.buttonHint.szTextPC,param1.buttonHint.szTextPS4,param1.buttonHint.szTextXB1,1,null);
++         if(this.petAvailable && (this.petIsHealButton(param1) || this.petIsInteractButton(param1)))
++         {
++            var a:Object = this.petActions[int(param1.type)];
++            a.hint = _loc2_;
++            a.ps = String(param1.buttonHint.szTextPS4);
++            a.xb = String(param1.buttonHint.szTextXB1);
++            if(this.petArmed && a.active)
++            {
++               this.petSetHint(a,a.label);
++            }
++         }
+          _loc2_.canHold = param1.pressAndHold;
+          _loc2_.ButtonEnabled = param1.enabled;
+          _loc2_.IsWarning = param1.isWarning;
+@@ -225,11 +1216,29 @@
+       private function onDataUpdate(param1:FromClientDataEvent) : void
+       {
+          var _loc2_:TextLineMetrics = null;
++         var oldName:String = this.petName;
++         var oldHeal:Boolean = this.petCanHeal;
++         var oldAvailable:Boolean = this.petAvailable;
++         this.petLastData = param1.data;
++         this.petAvailable = this.petMatches(param1.data);
++         this.petInspectTarget(param1.data);
++         if(!this.petAvailable || !oldAvailable || oldName != this.petName || oldHeal != this.petCanHeal)
++         {
++            if(this.petApi != null || this.petArmed)
++            {
++               this.petRelease();
++            }
++            this.petRetry = 0;
++         }
++         for each(var a:Object in this.petActions)
++         {
++            a.hint = null;
++         }
+          this.buildButtonInfo(param1.data.buttons);
+          this.show = param1.data.show;
+          this.showInventory = false;
+          this.isSyncing = param1.data.syncing;
+-         this.Header_mc.Header_tf.text = param1.data.headerText.toUpperCase();
++         this.Header_mc.Header_tf.text = String(param1.data.headerText).toUpperCase();
+          if(this.Header_mc.TaggedForSearch_mc)
+          {
+             this.Header_mc.TaggedForSearch_mc.visible = param1.data.taggedForSearch;
+@@ -240,6 +1249,10 @@
+             }
+          }
+          this.decideHeaderTextColor();
++         if(this.petAvailable && !this.petArmed)
++         {
++            this.petTick(null);
++         }
+       }
+       
+       private function getButtonTypeFromEvent(param1:String) : int
+@@ -295,6 +1308,30 @@
+          var _loc5_:HUDFrobberButtonData = null;
+          var _loc6_:uint = 0;
+          var _loc3_:Boolean = false;
++         if((param1 == "QCXButton" || param1 == "QCAButton") && this.petAvailable)
++         {
++            if(!this.petArmed)
++            {
++               this.petTick(null);
++            }
++            var a:Object = this.petActions[param1 == "QCAButton" ? BUTTON_TYPE_A : BUTTON_TYPE_X];
++            if(this.petArmed && a.active && this.petControls() != null)
++            {
++               return true;
++            }
++         }
++         if(param1 == "__PET_REBIND_HEAL")
++         {
++            param1 = "QCXButton";
++         }
++         if(param1 == "__PET_REBIND_INTERACT")
++         {
++            param1 = "QCAButton";
++         }
++         if(param1 == "Quickkeys" && this.petSuppressesFavorites() && this.petControls() != null)
++         {
++            return true;
++         }
+          var _loc4_:int = this.getButtonTypeFromEvent(param1);
+          if(_loc4_ >= 0)
+          {
